@@ -444,9 +444,6 @@ class BiGVRDTA(nn.Module):
 
         return dta_pred, bs_logits
 
-# Preserve imports in training and evaluation scripts.
-HGCNDTAV2 = BiGVRDTA
-
 
 def get_bs_scores(model):
     """Return the mean layer-3 interaction gate per residue after a forward pass."""
