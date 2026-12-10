@@ -1,25 +1,12 @@
-﻿import dgl
+import dgl
 import dgl.nn.pytorch as dglnn
 import dgl.function as fn
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-
-# ============================================================
-# 1. Cross-graph interaction without explicit distance edges
-#    Teacher's suggestion: keep intra-graph edges, but let the
-#    protein-ligand interaction be learned by attention.
-# ============================================================
-
 class BidirectionalCrossAttention(nn.Module):
-    """
-    Dense bidirectional cross-attention inside each complex.
-
-    No residue-atom interaction edges are required. Ligand atoms attend
-    to residues, and residues attend to ligand atoms. The returned tensors
-    are used as the "external" messages in the existing GRU-style fusion.
-    """
+    """Exchange messages between ligand atoms and pocket residues within each complex."""
 
     def __init__(self, ligand_dim, residue_dim, num_heads=4, dropout=0.1):
         super().__init__()
@@ -51,10 +38,10 @@ class BidirectionalCrossAttention(nn.Module):
         max_lig = max(lig_counts)
         max_res = max(res_counts)
 
-        # Pad variable-length sequences so the whole batch runs in one kernel call.
+        # Pad each complex to the batch maximum for batched attention.
         lig_padded = ligand_feat.new_zeros(B, max_lig, ligand_feat.shape[-1])
         res_padded = residue_feat.new_zeros(B, max_res, residue_feat.shape[-1])
-        # True = position is padding (ignored by MHA)
+        # True marks a padded key that attention ignores.
         lig_key_mask = torch.ones(B, max_lig, dtype=torch.bool, device=device)
         res_key_mask = torch.ones(B, max_res, dtype=torch.bool, device=device)
 
@@ -67,7 +54,6 @@ class BidirectionalCrossAttention(nn.Module):
             lig_start += lc
             res_start += rc
 
-        # Single batched attention call instead of B sequential calls.
         lig_msg, _ = self.ligand_from_residue(
             lig_padded, res_padded, res_padded,
             key_padding_mask=res_key_mask, need_weights=False,
@@ -77,7 +63,7 @@ class BidirectionalCrossAttention(nn.Module):
             key_padding_mask=lig_key_mask, need_weights=False,
         )
 
-        # Write results back into pre-allocated contiguous tensors.
+        # Remove padding and restore the original batched node order.
         lig_out = ligand_feat.new_empty(ligand_feat.shape)
         res_out = residue_feat.new_empty(residue_feat.shape)
         lig_start = res_start = 0
@@ -89,43 +75,21 @@ class BidirectionalCrossAttention(nn.Module):
 
         return lig_out, res_out
 
-
-# ============================================================
-# 2. Message fusion: GRU-style vector gate
-#
-#    Difference from model.py GatedHeterogeneousAggregator:
-#      model.py : scalar gate in (0,1) from cat([m_int, m_ext])
-#                 → one number per node, symmetric input
-#      Here     : vector gate (d-dim) from m_ext alone
-#                 → per-dimension interaction strength,
-#                   gate driven only by the cross-graph signal
-#
-#    Binding site hook:
-#      last_gate_residue [N_res, d] encodes how strongly each
-#      residue dimension is updated by ligand interaction.
-#      g.mean(-1) is a natural per-residue binding site score.
-#      When adding the BS task, attach a classification head here.
-# ============================================================
-
 class GRUFuseAggregator(nn.Module):
 
     def __init__(self, ligand_dim, residue_dim):
         super().__init__()
 
-        # Ligand branch
         self.lig_W_int  = nn.Linear(ligand_dim, ligand_dim)
         self.lig_W_ext  = nn.Linear(ligand_dim, ligand_dim)
         self.lig_W_gate = nn.Linear(ligand_dim, ligand_dim)
         self.lig_norm   = nn.LayerNorm(ligand_dim)
 
-        # Residue branch
         self.res_W_int  = nn.Linear(residue_dim, residue_dim)
         self.res_W_ext  = nn.Linear(residue_dim, residue_dim)
         self.res_W_gate = nn.Linear(residue_dim, residue_dim)
         self.res_norm   = nn.LayerNorm(residue_dim)
 
-        # Binding site hook — set during forward, gradient preserved.
-        # Shape: [N_residue, residue_dim] after each forward pass.
         self.last_gate_residue = None
 
     def forward(self, tensors, dsttype):
@@ -148,15 +112,10 @@ class GRUFuseAggregator(nn.Module):
             g      = torch.sigmoid(self.res_W_gate(m_ext))
             h_int  = torch.tanh(self.res_W_int(m_int))
             h_ext  = torch.tanh(self.res_W_ext(m_ext))
-            self.last_gate_residue = g          # keep grad for BS task
+            self.last_gate_residue = g
             return self.res_norm((1 - g) * h_int + g * h_ext)
 
         return None
-
-
-# ============================================================
-# 3. Internal edge conv wrapper (GatedGCNConv)
-# ============================================================
 
 class GatedGCNConvWrapper(nn.Module):
 
@@ -194,11 +153,6 @@ class GatedGCNConvWrapper(nn.Module):
             updated_edge_feat = self.edge_back_proj(updated_edge_feat)
 
         return node_feat, updated_edge_feat
-
-
-# ============================================================
-# 4. Heterogeneous graph conv with edge feature update
-# ============================================================
 
 class HeteroGraphConvWithEdge(nn.Module):
 
@@ -245,13 +199,8 @@ class HeteroGraphConvWithEdge(nn.Module):
             return rsts, updated_edge_feats
         return rsts
 
-
-# ============================================================
-# 5. Sequence + SMILES branch for DTA-only fusion
-# ============================================================
-
 class SequenceSmilesBranch(nn.Module):
-    """DeepDTA-style protein sequence + SMILES feature encoder."""
+    """Encode protein sequences and ligand SMILES with separate 1D CNNs."""
 
     def __init__(self, num_filters=32, embed_dim=128, dropout=0.1):
         super().__init__()
@@ -286,12 +235,8 @@ class SequenceSmilesBranch(nn.Module):
         seq_h = self.seq_cnn(seq_h).squeeze(-1)
         return self.dropout(torch.cat([smi_h, seq_h], dim=-1))
 
-
-# ============================================================
-# 6. Main model: HGCNDTAV2
-# ============================================================
-
-class HGCNDTAV2(nn.Module):
+class BiGVRDTA(nn.Module):
+    """BiGVR-DTA model for protein-ligand binding affinity prediction."""
 
     def __init__(self,
                  in_feat_ligand=108,
@@ -318,7 +263,6 @@ class HGCNDTAV2(nn.Module):
             raise ValueError("seq_smi_fusion must be 'residual' or 'weighted'.")
         self.seq_smi_fusion = seq_smi_fusion
 
-        # BatchNorm after each conv layer
         self.ligand_bn1  = nn.BatchNorm1d(108)
         self.ligand_bn2  = nn.BatchNorm1d(216)
         self.ligand_bn3  = nn.BatchNorm1d(432)
@@ -326,7 +270,6 @@ class HGCNDTAV2(nn.Module):
         self.residue_bn2 = nn.BatchNorm1d(216)
         self.residue_bn3 = nn.BatchNorm1d(432)
 
-        # GRU-style vector gate aggregators
         self.aggregator1 = GRUFuseAggregator(ligand_dim=108,  residue_dim=128)
         self.aggregator2 = GRUFuseAggregator(ligand_dim=216,  residue_dim=216)
         self.aggregator3 = GRUFuseAggregator(ligand_dim=432,  residue_dim=432)
@@ -344,8 +287,8 @@ class HGCNDTAV2(nn.Module):
             num_heads=cross_num_heads, dropout=cross_dropout
         )
 
-        # Keep the unused modules in the state dict for checkpoint compatibility,
-        # but exclude them from optimization in the layer-3-only ablation.
+        # Freeze the first two cross-attention and fusion modules in third_only mode.
+        # Their parameters remain in the state dict for checkpoint compatibility.
         if self.cross_attention_layers == "third_only":
             for module in (
                 self.cross_attn1, self.cross_attn2,
@@ -353,19 +296,16 @@ class HGCNDTAV2(nn.Module):
             ):
                 module.requires_grad_(False)
 
-        # ===== Layer 1: 108/128 → 108/128 =====
         self.hconv01 = HeteroGraphConvWithEdge({
             'bond':           GatedGCNConvWrapper(108, ligand_edge_dim,  108),
             'r_r_interation': GatedGCNConvWrapper(128, residue_edge_dim, 128),
         }, aggregate=self.aggregator1)
 
-        # ===== Layer 2: 108/128 → 216/216 =====
         self.hconv02 = HeteroGraphConvWithEdge({
             'bond':           GatedGCNConvWrapper(108, ligand_edge_dim,  216),
             'r_r_interation': GatedGCNConvWrapper(128, residue_edge_dim, 216),
         }, aggregate=self.aggregator2)
 
-        # ===== Layer 3: 216/216 → 432/432 =====
         self.hconv03 = HeteroGraphConvWithEdge({
             'bond':           GatedGCNConvWrapper(216, ligand_edge_dim,  432),
             'r_r_interation': GatedGCNConvWrapper(216, residue_edge_dim, 432),
@@ -373,8 +313,6 @@ class HGCNDTAV2(nn.Module):
 
         self.seq_smi_branch = SequenceSmilesBranch() if self.use_seq_smi_branch else None
 
-        # DTA prediction head. When enabled, sequence/SMILES features are fused
-        # before fc01 instead of fusing scalar predictions at the end.
         dta_input_dim = 432 * 2
         if self.seq_smi_branch is not None:
             dta_input_dim += self.seq_smi_branch.out_dim
@@ -382,8 +320,7 @@ class HGCNDTAV2(nn.Module):
         self.fc02 = nn.Linear(1024, 512)
         self.fc03 = nn.Linear(512, 1)
 
-        # Binding site prediction head:
-        # combine residue context and interaction gate for richer BS cues.
+        # Score residues from their fused features and interaction gates.
         self.bs_head = nn.Sequential(
             nn.Linear(432 * 2, 256),
             nn.ReLU(),
@@ -393,8 +330,6 @@ class HGCNDTAV2(nn.Module):
 
         self.relu    = nn.ReLU()
         self.dropout = nn.Dropout(p=0.1)
-        # Residual mixing between original max pooling and BS-guided pooling.
-        # Keep alpha conservative to avoid hurting in-domain performance.
         self.bs_pool_alpha = float(bs_pool_alpha)
 
     def forward(self, graph, feat, seq_tokens=None, smi_tokens=None, seq_smi_mask=None):
@@ -470,17 +405,15 @@ class HGCNDTAV2(nn.Module):
         g.nodes['ligand_atom'].data['feat'] = h['ligand_atom']
         g.nodes['residue'].data['feat']     = h['residue']
 
-        # BS logits first (node-level), then use BS probability to guide residue readout.
+        # Use one sigmoid weight per residue for the weighted mean.
         bs_input = torch.cat([h['residue'], self.aggregator3.last_gate_residue], dim=-1)
         bs_logits = self.bs_head(bs_input).squeeze(-1)
         bs_prob = torch.sigmoid(bs_logits).unsqueeze(-1)  # [N_res, 1]
         g.nodes['residue'].data['bs_prob'] = bs_prob
 
-        # Original max readout (stable backbone).
         ligand_node_feat = dgl.readout_nodes(g, 'feat', op='max', ntype='ligand_atom')
         residue_max_feat = dgl.readout_nodes(g, 'feat', op='max', ntype='residue')
 
-        # BS-guided weighted mean readout for residues.
         residue_weighted_sum = dgl.readout_nodes(
             g, 'feat', weight='bs_prob', op='sum', ntype='residue'
         )
@@ -489,7 +422,7 @@ class HGCNDTAV2(nn.Module):
         ).clamp(min=1e-6)
         residue_bs_feat = residue_weighted_sum / residue_weight_sum
 
-        # Residual mix to reduce regression risk on 2016/2013.
+        # Interpolate between max pooling and the importance-weighted mean.
         alpha = self.bs_pool_alpha
         residue_node_feat = (1.0 - alpha) * residue_max_feat + alpha * residue_bs_feat
 
@@ -511,25 +444,12 @@ class HGCNDTAV2(nn.Module):
 
         return dta_pred, bs_logits
 
+# Preserve imports in training and evaluation scripts.
+HGCNDTAV2 = BiGVRDTA
 
-# ============================================================
-# 7. Binding site prediction interface (for future use)
-#
-#    After a forward pass, aggregator3.last_gate_residue holds
-#    [N_residue, 432] — the per-residue interaction gate from layer 3.
-#
-#    To add binding site prediction:
-#      1. Add a classification head (Linear 432→1) on last_gate_residue
-#      2. Generate labels: residues within 5Å of any ligand atom → 1
-#      3. Loss: BCEWithLogitsLoss with pos_weight for class imbalance
-#      4. Total loss = affinity_loss + lambda * bs_loss
-# ============================================================
 
 def get_bs_scores(model):
-    """
-    Per-residue binding site scores from the layer-3 interaction gate.
-    Returns [N_residue] tensor in (0, 1). Use after model.forward().
-    """
+    """Return the mean layer-3 interaction gate per residue after a forward pass."""
     g = model.aggregator3.last_gate_residue
     if g is None:
         return None
