@@ -13,9 +13,9 @@ The residue scoring head takes the fused residue features and their interaction 
 The main experiments use the Smooth L1 affinity regression loss to train the residue scoring head end to end. The model configuration for these experiments is shown below.
 
 ```python
-from model import HGCNDTAV2
+from model import BiGVRDTA
 
-model = HGCNDTAV2(
+model = BiGVRDTA(
     cross_attention_layers="third_only",
     cross_num_heads=4,
     use_seq_smi_branch=True,
@@ -50,4 +50,5 @@ The Linux training environment used Python 3.8.20, PyTorch 2.4.1, and DGL 2.0.0,
 | [model.png](./model.png) | Architecture figure displayed above. |
 
 Metrics can be recalculated from paired experimental and predicted affinities in the same sample order. Reproducing the benchmark predictions from checkpoints requires the fixed splits, prepared inputs, model weights, and evaluation workflow described in the manuscript.
+
 
